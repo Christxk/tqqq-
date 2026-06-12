@@ -1,0 +1,629 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TQQQ 量化策略回测</title>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
+<style>
+:root {
+  --bg: #0d1117; --card: #161b22; --border: #30363d;
+  --text: #c9d1d9; --text2: #8b949e;
+  --green: #26a641; --red: #f85149; --blue: #58a6ff; --orange: #d29922;
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  background: var(--bg); color: var(--text); min-height: 100vh;
+}
+.header {
+  background: var(--card); border-bottom: 1px solid var(--border);
+  padding: 14px 20px; display: flex; align-items: center; gap: 16px;
+  flex-wrap: wrap; position: sticky; top: 0; z-index: 100;
+}
+.header h1 { font-size: 18px; font-weight: 700; white-space: nowrap; }
+.controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.controls label { font-size: 12px; color: var(--text2); font-weight: 500; }
+.controls input[type="date"] {
+  background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 10px; font-size: 13px; font-family: inherit;
+}
+.controls input[type="date"]:focus { border-color: var(--blue); outline: none; }
+.controls button {
+  border: none; border-radius: 6px; padding: 7px 16px;
+  font-size: 13px; font-weight: 600; cursor: pointer; font-family: inherit;
+}
+.btn-run { background: #238636; color: #fff; }
+.btn-run:hover { opacity: 0.85; }
+.btn-run:disabled { opacity: 0.4; cursor: not-allowed; }
+.btn-reset { background: var(--border); color: var(--text); }
+.summary-bar {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px; padding: 14px 20px;
+}
+.summary-card {
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: 10px; padding: 14px 16px;
+}
+.summary-card .label { font-size: 11px; color: var(--text2); margin-bottom: 4px; font-weight: 500; }
+.summary-card .value { font-size: 20px; font-weight: 800; letter-spacing: -0.5px; }
+.summary-card .sub { font-size: 11px; color: var(--text2); margin-top: 4px; }
+.pct-badge { display: inline-block; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 4px; margin-left: 4px; }
+.pct-up { background: rgba(38,166,65,0.15); color: var(--green); }
+.pct-dn { background: rgba(248,81,73,0.15); color: var(--red); }
+.chart-section {
+  margin: 0 20px 14px; background: var(--card);
+  border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+}
+.chart-header {
+  padding: 14px 18px 4px; font-size: 14px; font-weight: 600;
+  display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+}
+.chart-hint { font-size: 11px; color: var(--text2); font-weight: 400; }
+.toggle-chips { display: flex; gap: 8px; flex-wrap: wrap; padding: 4px 18px 10px; }
+.toggle-chip {
+  display: flex; align-items: center; gap: 5px;
+  padding: 4px 10px; border-radius: 16px; font-size: 11px; font-weight: 500;
+  cursor: pointer; border: 1.5px solid transparent; user-select: none;
+}
+.toggle-chip.on { border-color: var(--chip-color); background: var(--bg); color: var(--text); }
+.toggle-chip.off { border-color: var(--border); background: transparent; color: var(--text2); }
+.toggle-chip .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+#mainChart { width: 100%; height: 500px; }
+#stateChart { width: 100%; height: 180px; }
+#distChart { width: 100%; height: 380px; }
+.loading-overlay {
+  display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+  background: rgba(13,17,23,0.8); z-index: 200;
+  justify-content: center; align-items: center; flex-direction: column; gap: 12px;
+}
+.loading-overlay.active { display: flex; }
+.spinner {
+  width: 36px; height: 36px; border: 3px solid var(--border);
+  border-top-color: var(--blue); border-radius: 50%; animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.error-toast {
+  position: fixed; top: 20px; right: 20px; background: #da3633; color: #fff;
+  padding: 12px 20px; border-radius: 8px; font-size: 13px; z-index: 300; display: none;
+}
+.error-toast.show { display: block; }
+.footer-note { text-align: center; padding: 12px 20px; font-size: 11px; color: var(--text2); line-height: 1.6; }
+.state-legend { display: flex; gap: 12px; flex-wrap: wrap; padding: 4px 18px 10px; font-size: 11px; }
+.state-legend span { display: flex; align-items: center; gap: 4px; }
+.state-legend .dot { width: 8px; height: 8px; border-radius: 2px; }
+</style>
+</head>
+<body>
+<div class="header">
+  <h1>TQQQ 量化策略回测</h1>
+  <div class="controls">
+    <label>开始</label>
+    <input type="date" id="startDate" value="1999-03-15" />
+    <label>结束</label>
+    <input type="date" id="endDate" value="2025-12-31" />
+    <button class="btn-run" id="runBtn" onclick="runBacktest()">开始回测</button>
+    <button class="btn-reset" onclick="resetZoom()">重置缩放</button>
+  </div>
+</div>
+
+<div class="loading-overlay" id="loading">
+  <div class="spinner"></div>
+  <div style="color:var(--text2);font-size:14px;">正在获取数据并模拟策略...</div>
+</div>
+<div class="error-toast" id="errorToast"></div>
+<div id="summaryArea" class="summary-bar"></div>
+
+<div class="chart-section">
+  <div class="chart-header">
+    <span>总资产走势</span>
+  </div>
+  <div class="toggle-chips" id="toggleChips"></div>
+  <div id="mainChart"></div>
+</div>
+
+<div class="chart-section">
+  <div class="chart-header">
+    <span>策略状态时间线</span>
+    <span class="chart-hint">6 种市场状态随时间的切换</span>
+  </div>
+  <div class="state-legend">
+    <span><span class="dot" style="background:#58a6ff;"></span>NORMAL 常态</span>
+    <span><span class="dot" style="background:#3fb950;"></span>ZONE_BATTLE_ATTACK 进攻</span>
+    <span><span class="dot" style="background:#d29922;"></span>ZONE_BATTLE_DEFEND 防守</span>
+    <span><span class="dot" style="background:#f85149;"></span>ZONE_DESPAIR_TQQQ 深坑</span>
+    <span><span class="dot" style="background:#8b949e;"></span>BEAR_CASH 空仓</span>
+    <span><span class="dot" style="background:#ff7b72;"></span>TOP_ESCAPE 逃顶</span>
+  </div>
+  <div id="stateChart"></div>
+</div>
+
+<div class="chart-section">
+  <div class="chart-header">
+    <span>资产分布结构 <span id="distDate" style="color:var(--text2);font-weight:400;font-size:12px;">-</span></span>
+    <span class="chart-hint">点击总资产走势图查看当日分布</span>
+  </div>
+  <div id="distChart"></div>
+</div>
+
+<div class="chart-section">
+  <div class="chart-header">
+    <span>交易日志 <span id="logCount" style="color:var(--text2);font-weight:400;font-size:12px;"></span></span>
+    <span class="chart-hint">所有状态切换、买卖、过滤事件的详细记录</span>
+  </div>
+  <div style="max-height:500px;overflow-y:auto;">
+    <table id="tradeLogTable" style="width:100%;border-collapse:collapse;font-size:12px;">
+      <thead>
+        <tr style="position:sticky;top:0;background:var(--card);z-index:1;">
+          <th style="padding:8px 12px;text-align:left;border-bottom:1px solid var(--border);color:var(--text2);white-space:nowrap;">日期</th>
+          <th style="padding:8px 12px;text-align:left;border-bottom:1px solid var(--border);color:var(--text2);white-space:nowrap;">类型</th>
+          <th style="padding:8px 12px;text-align:left;border-bottom:1px solid var(--border);color:var(--text2);">详情</th>
+          <th style="padding:8px 12px;text-align:right;border-bottom:1px solid var(--border);color:var(--text2);white-space:nowrap;">QQQ价格</th>
+          <th style="padding:8px 12px;text-align:right;border-bottom:1px solid var(--border);color:var(--text2);white-space:nowrap;">TQQQ价格</th>
+          <th style="padding:8px 12px;text-align:right;border-bottom:1px solid var(--border);color:var(--text2);white-space:nowrap;">总资产</th>
+        </tr>
+      </thead>
+      <tbody id="tradeLogBody"></tbody>
+    </table>
+  </div>
+</div>
+
+<div class="footer-note">
+  初始资金 100,000 美元 | 策略根据 QQQ 的 MA200/MA20/回撤/成交量自动切换 6 种状态 | T+1 结算（卖出次日买入）| Anti-V 反转过滤
+  <br>状态说明：NORMAL(QQQ45%/TQQQ45%) | ATTACK(TQQQ99%) | DEFEND(QQQ90%) | DESPAIR(TQQQ99%) | CASH(100%现金) | ESCAPE(QQQ90%)
+</div>
+
+<script>
+const STRAT_CONFIG = [
+  { key: 'strategy', name: 'TQQQ策略(原)', short: '原策略', color: '#f85149' },
+  { key: 'strategy_opt', name: 'TQQQ策略(优化)', short: '优化', color: '#ff7b72' },
+  { key: 'ma200_switch', name: 'MA200切换', short: 'MA200', color: '#a371f7' },
+  { key: 'qld_bh', name: 'QLD 买入持有', short: 'QLD持有', color: '#d29922' },
+  { key: 'qqq_bh', name: 'QQQ 买入持有', short: 'QQQ持有', color: '#58a6ff' },
+  { key: 'tqqq_bh', name: 'TQQQ 买入持有', short: 'TQQQ持有', color: '#3fb950' },
+];
+
+const STATE_COLORS = {
+  'NORMAL': '#58a6ff',
+  'ZONE_BATTLE_ATTACK': '#3fb950',
+  'ZONE_BATTLE_DEFEND': '#d29922',
+  'ZONE_DESPAIR_TQQQ': '#f85149',
+  'BEAR_CASH': '#8b949e',
+  'TOP_ESCAPE': '#ff7b72',
+  'INIT': '#484f58',
+};
+
+let allResults = null;
+let stateTimeline = null;
+let tradeLog = null;
+let totalInvested = 0;
+let mainChart = null;
+let stateChart = null;
+let distChart = null;
+let selectedDate = null;
+let visibility = {};
+
+STRAT_CONFIG.forEach(s => { visibility[s.key] = true; });
+
+function initCharts() {
+  mainChart = echarts.init(document.getElementById('mainChart'));
+  stateChart = echarts.init(document.getElementById('stateChart'));
+  distChart = echarts.init(document.getElementById('distChart'));
+
+  mainChart.getZr().on('click', function(params) {
+    if (!mainChart || !allResults) return;
+    const pointInGrid = mainChart.convertFromPixel('grid', [params.offsetX, params.offsetY]);
+    if (!pointInGrid) return;
+    const xIdx = Math.round(pointInGrid[0]);
+    const dates = allResults.strategy.map(s => s.date);
+    if (xIdx >= 0 && xIdx < dates.length) {
+      selectedDate = dates[xIdx];
+      document.getElementById('distDate').textContent = ' — 选中：' + selectedDate;
+      updateDistChart(selectedDate);
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    mainChart?.resize();
+    stateChart?.resize();
+    distChart?.resize();
+  });
+}
+
+function fmtMoney(v) {
+  if (v == null || isNaN(v)) return '0';
+  const abs = Math.abs(v);
+  if (abs >= 1e6) return (v / 1e6).toFixed(2) + 'M';
+  if (abs >= 1e4) return (v / 1e4).toFixed(2) + '万';
+  return v.toFixed(0);
+}
+function fmtPct(v) { return (v >= 0 ? '+' : '') + v.toFixed(1) + '%'; }
+
+function showError(msg) {
+  const el = document.getElementById('errorToast');
+  el.textContent = msg;
+  el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 4000);
+}
+
+function runBacktest() {
+  const start = document.getElementById('startDate').value;
+  const end = document.getElementById('endDate').value;
+  if (!start || !end) { showError('请选择开始和结束日期'); return; }
+  if (start >= end) { showError('开始日期必须早于结束日期'); return; }
+
+  const btn = document.getElementById('runBtn');
+  btn.disabled = true; btn.textContent = '计算中...';
+  document.getElementById('loading').classList.add('active');
+
+  const apiBase = (window.location.protocol === 'file:')
+    ? 'http://localhost:5001' : window.location.origin;
+
+  fetch(apiBase + '/api/backtest?start=' + start + '&end=' + end)
+    .then(r => r.json())
+    .then(data => {
+      btn.disabled = false; btn.textContent = '开始回测';
+      document.getElementById('loading').classList.remove('active');
+      if (data.error) { showError(data.error); return; }
+
+      allResults = data.results;
+      stateTimeline = data.state_timeline || [];
+      tradeLog = data.trade_log || [];
+      totalInvested = data.total_invested || INITIAL_CAPITAL;
+      renderToggleChips();
+      renderSummary(data);
+      renderMainChart(data);
+      renderStateChart();
+      renderTradeLog();
+
+      const snaps = data.results.strategy;
+      selectedDate = snaps[snaps.length - 1].date;
+      document.getElementById('distDate').textContent = ' — 最新：' + selectedDate;
+      updateDistChart(selectedDate);
+    })
+    .catch(err => {
+      btn.disabled = false; btn.textContent = '开始回测';
+      document.getElementById('loading').classList.remove('active');
+      showError('请求失败: ' + err.message);
+    });
+}
+
+function renderToggleChips() {
+  let html = '';
+  STRAT_CONFIG.forEach(s => {
+    const on = visibility[s.key];
+    html += '<div class="toggle-chip ' + (on ? 'on' : 'off') + '" style="--chip-color:' + s.color + '" data-key="' + s.key + '" onclick="toggleStrat(this)">'
+      + '<span class="dot" style="background:' + (on ? s.color : '#484f58') + '"></span>' + s.short
+      + '</div>';
+  });
+  document.getElementById('toggleChips').innerHTML = html;
+}
+
+function toggleStrat(el) {
+  const key = el.dataset.key;
+  visibility[key] = !visibility[key];
+  const on = visibility[key];
+  el.classList.toggle('on', on);
+  el.classList.toggle('off', !on);
+  const dot = el.querySelector('.dot');
+  const cfg = STRAT_CONFIG.find(s => s.key === key);
+  dot.style.background = on ? cfg.color : '#484f58';
+  const action = on ? 'legendSelect' : 'legendUnSelect';
+  if (mainChart) mainChart.dispatchAction({ type: action, name: cfg.name });
+  if (selectedDate) updateDistChart(selectedDate);
+}
+
+function renderSummary(data) {
+  const metrics = data.metrics || {};
+  let maxVal = 0, maxKey = '';
+  STRAT_CONFIG.forEach(s => {
+    const snaps = data.results[s.key];
+    if (!snaps) return;
+    const last = snaps[snaps.length - 1];
+    if (last.total > maxVal) { maxVal = last.total; maxKey = s.key; }
+  });
+
+  let html = '';
+  STRAT_CONFIG.forEach(s => {
+    const snaps = data.results[s.key];
+    if (!snaps) return;
+    const last = snaps[snaps.length - 1];
+    const first = snaps[0];
+    const ret = first.total > 0 ? (last.total - first.total) / first.total * 100 : 0;
+    const m = metrics[s.key] || {};
+    const isBest = s.key === maxKey;
+
+    const ddColor = Math.abs(m.max_drawdown || 0) < 30 ? 'var(--green)' :
+                    Math.abs(m.max_drawdown || 0) < 60 ? 'var(--orange)' : 'var(--red)';
+    const sharpeVal = m.sharpe || 0;
+    const sharpeColor = sharpeVal >= 1 ? 'var(--green)' :
+                         sharpeVal >= 0.5 ? 'var(--orange)' : 'var(--red)';
+
+    html += '<div class="summary-card" style="border-left:3px solid ' + s.color + ';' + (isBest ? 'box-shadow:0 0 0 1px ' + s.color + '30;' : '') + '">'
+      + '<div class="label">' + (isBest ? '👑 ' : '') + s.name + '</div>'
+      + '<div class="value" style="color:' + s.color + ';">' + fmtMoney(last.total) + '</div>'
+      + '<div class="sub">'
+      + '收益率 <span class="pct-badge ' + (ret >= 0 ? 'pct-up' : 'pct-dn') + '">' + fmtPct(ret) + '</span>'
+      + ' 年化 ' + fmtPct(m.annual_return || 0) + ' | 初始 ' + fmtMoney(first.total)
+      + '</div>'
+      + '<div style="display:flex;gap:14px;margin-top:6px;font-size:11px;flex-wrap:wrap;">'
+      + '<span>最大回撤 <b style="color:' + ddColor + '">' + (m.max_drawdown || 0).toFixed(1) + '%</b></span>'
+      + '<span>波动率 <b>' + (m.volatility || 0).toFixed(1) + '%</b></span>'
+      + '<span>夏普 <b style="color:' + sharpeColor + '">' + sharpeVal.toFixed(2) + '</b></span>'
+      + '</div></div>';
+  });
+  document.getElementById('summaryArea').innerHTML = html;
+}
+
+function renderMainChart(data) {
+  if (!mainChart) initCharts();
+
+  const dates = data.results.strategy.map(s => s.date);
+  const series = [];
+
+  STRAT_CONFIG.forEach(s => {
+    if (!data.results[s.key]) return;
+    series.push({
+      name: s.name,
+      type: 'line',
+      data: data.results[s.key].map(x => x.total),
+      smooth: false, symbol: 'none',
+      lineStyle: { width: s.key === 'strategy' ? 2.5 : 1.5, color: s.color },
+      itemStyle: { color: s.color },
+      emphasis: { focus: 'series', lineStyle: { width: 4 } },
+    });
+  });
+
+  const option = {
+    backgroundColor: '#161b22',
+    animation: false,
+    tooltip: {
+      trigger: 'axis',
+      backgroundColor: '#1c2128', borderColor: '#30363d',
+      textStyle: { color: '#c9d1d9', fontSize: 12, fontFamily: 'inherit' },
+      formatter: function(params) {
+        if (!params || params.length === 0) return '';
+        let h = '<strong style="font-size:13px;">' + params[0].axisValue + '</strong><br/>';
+        params.forEach(p => {
+          h += '<span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:' + p.color + ';margin-right:6px;"></span>';
+          h += p.seriesName + ': <strong>' + fmtMoney(p.value) + '</strong><br/>';
+        });
+        return h;
+      }
+    },
+    legend: { show: false },
+    grid: { left: 70, right: 24, top: 16, bottom: 64 },
+    xAxis: {
+      type: 'category', data: dates,
+      axisLine: { lineStyle: { color: '#21262d' } },
+      axisTick: { alignWithLabel: true, lineStyle: { color: '#21262d' } },
+      axisLabel: {
+        color: '#484f58', fontSize: 10,
+        formatter: function(v) {
+          const d = new Date(v);
+          if ((d.getMonth() === 0 || d.getMonth() === 6) && d.getDate() <= 10) return d.getFullYear();
+          return '';
+        }
+      },
+      splitLine: { show: false },
+    },
+    yAxis: {
+      type: 'value', axisLine: { show: false },
+      axisLabel: { color: '#484f58', fontSize: 10, formatter: v => fmtMoney(v) },
+      splitLine: { lineStyle: { color: '#1a1f26' } },
+      scale: true,
+      min: function(v) { return v.min * 0.85; },
+    },
+    dataZoom: [
+      {
+        type: 'slider', bottom: 32, height: 22,
+        borderColor: '#21262d', backgroundColor: '#0d1117',
+        fillerColor: 'rgba(88,166,255,0.12)',
+        handleStyle: { color: '#58a6ff', borderColor: '#58a6ff' },
+        textStyle: { color: '#484f58', fontSize: 10 },
+        moveHandleSize: 0, showDetail: false,
+        start: 0, end: 100,
+      },
+      {
+        type: 'inside', start: 0, end: 100,
+        zoomOnMouseWheel: true, moveOnMouseMove: true, moveOnMouseWheel: false,
+      },
+    ],
+    series: series,
+  };
+
+  mainChart.setOption(option, true);
+
+  // Apply visibility
+  STRAT_CONFIG.forEach(s => {
+    const action = visibility[s.key] ? 'legendSelect' : 'legendUnSelect';
+    mainChart.dispatchAction({ type: action, name: s.name });
+  });
+}
+
+function renderStateChart() {
+  if (!stateChart) initCharts();
+  if (!stateTimeline || stateTimeline.length === 0) return;
+
+  const dates = stateTimeline.map(s => s.date);
+  const stateData = stateTimeline.map(s => s.state);
+
+  // Map states to numeric values for heatmap
+  const stateOrder = ['TOP_ESCAPE', 'ZONE_DESPAIR_TQQQ', 'ZONE_BATTLE_ATTACK', 'ZONE_BATTLE_DEFEND', 'BEAR_CASH', 'NORMAL', 'INIT'];
+  const stateLabels = ['逃顶', '深坑TQQQ', '进攻', '防守', '空仓', '常态', '初始'];
+  const stateColors = ['#ff7b72', '#f85149', '#3fb950', '#d29922', '#8b949e', '#58a6ff', '#484f58'];
+
+  const seriesData = stateData.map((s, i) => {
+    const idx = stateOrder.indexOf(s);
+    return { value: [dates[i], idx >= 0 ? stateOrder.length - 1 - idx : 0] };
+  });
+
+  stateChart.setOption({
+    backgroundColor: '#161b22',
+    animation: false,
+    tooltip: {
+      trigger: 'axis',
+      backgroundColor: '#1c2128', borderColor: '#30363d',
+      textStyle: { color: '#c9d1d9', fontSize: 12, fontFamily: 'inherit' },
+      formatter: function(params) {
+        if (!params || params.length === 0) return '';
+        const d = params[0].value[0];
+        const idx = stateOrder[stateData[dates.indexOf(d)]];
+        return d + '<br/>状态: <b>' + idx + '</b>';
+      }
+    },
+    grid: { left: 0, right: 28, top: 8, bottom: 64 },
+    xAxis: {
+      type: 'category', data: dates,
+      axisLine: { lineStyle: { color: '#21262d' } },
+      axisTick: { show: false },
+      axisLabel: {
+        color: '#484f58', fontSize: 10,
+        formatter: function(v) {
+          const d = new Date(v);
+          if ((d.getMonth() === 0 || d.getMonth() === 6) && d.getDate() <= 10) return d.getFullYear();
+          return '';
+        }
+      },
+      splitLine: { show: false },
+    },
+    yAxis: {
+      type: 'value',
+      min: 0, max: stateOrder.length - 1,
+      interval: 1,
+      axisLine: { show: false },
+      axisTick: { show: false },
+      axisLabel: {
+        color: '#8b949e', fontSize: 10,
+        formatter: function(v) {
+          const idx = stateOrder.length - 1 - v;
+          return stateLabels[idx] || '';
+        }
+      },
+      splitLine: { show: false },
+    },
+    dataZoom: [
+      {
+        type: 'slider', bottom: 32, height: 22,
+        borderColor: '#21262d', backgroundColor: '#0d1117',
+        fillerColor: 'rgba(88,166,255,0.12)',
+        handleStyle: { color: '#58a6ff', borderColor: '#58a6ff' },
+        textStyle: { color: '#484f58', fontSize: 10 },
+        moveHandleSize: 0, showDetail: false,
+        start: 0, end: 100,
+      },
+      {
+        type: 'inside', start: 0, end: 100,
+        zoomOnMouseWheel: false, moveOnMouseMove: true, moveOnMouseWheel: false,
+        connectDataZoom: 0,
+      },
+    ],
+    series: [{
+      type: 'scatter',
+      data: seriesData,
+      symbolSize: 2,
+      itemStyle: {
+        color: function(params) {
+          const d = dates[params.dataIndex];
+          const s = stateData[dates.indexOf(d)];
+          return STATE_COLORS[s] || '#484f58';
+        }
+      },
+    }],
+  }, true);
+}
+
+function updateDistChart(date) {
+  if (!distChart) initCharts();
+  if (!allResults || !date) return;
+
+  const cats = [], qqqVals = [], tqqqVals = [], cashVals = [], colors = [];
+
+  STRAT_CONFIG.forEach(s => {
+    if (!visibility[s.key]) return;
+    const found = (allResults[s.key] || []).find(x => x.date === date);
+    if (!found) return;
+    cats.push(s.short);
+    qqqVals.push(found.qqq || 0);
+    tqqqVals.push(found.tqqq || 0);
+    cashVals.push(found.cash || 0);
+    colors.push(s.color);
+  });
+
+  if (cats.length === 0) { distChart.clear(); return; }
+
+  distChart.setOption({
+    backgroundColor: '#161b22', animation: false,
+    tooltip: {
+      trigger: 'axis', axisPointer: { type: 'shadow' },
+      backgroundColor: '#1c2128', borderColor: '#30363d',
+      textStyle: { color: '#c9d1d9', fontSize: 12, fontFamily: 'inherit' },
+      formatter: function(params) {
+        let h = '<strong>' + params[0].axisValue + '</strong><br/>';
+        let total = 0;
+        params.forEach(p => { total += p.value; });
+        params.forEach(p => {
+          const pct = total > 0 ? (p.value / total * 100).toFixed(1) : '0.0';
+          h += '<span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:' + p.color + ';margin-right:6px;"></span>';
+          h += p.seriesName + ': <strong>' + fmtMoney(p.value) + '</strong> (' + pct + '%)<br/>';
+        });
+        h += '<hr style="border-color:#30363d;margin:2px 0;">总计: <strong>' + fmtMoney(total) + '</strong>';
+        return h;
+      }
+    },
+    legend: { bottom: 6, textStyle: { color: '#8b949e', fontSize: 10 }, itemWidth: 12, itemHeight: 8, data: ['QQQ', 'TQQQ', '现金'] },
+    grid: { left: 70, right: 20, top: 16, bottom: 48 },
+    xAxis: { type: 'category', data: cats, axisLabel: { color: '#c9d1d9', fontSize: 11 }, axisLine: { lineStyle: { color: '#21262d' } }, axisTick: { show: false } },
+    yAxis: { type: 'value', axisLabel: { color: '#484f58', fontSize: 10, formatter: v => fmtMoney(v) }, splitLine: { lineStyle: { color: '#1a1f26' } } },
+    series: [
+      { name: 'QQQ', type: 'bar', stack: 'total', data: qqqVals, itemStyle: { color: '#58a6ff' }, emphasis: { focus: 'series' } },
+      { name: 'TQQQ', type: 'bar', stack: 'total', data: tqqqVals, itemStyle: { color: '#f85149' }, emphasis: { focus: 'series' } },
+      { name: '现金', type: 'bar', stack: 'total', data: cashVals, itemStyle: { color: '#d29922' }, emphasis: { focus: 'series' } },
+    ],
+  }, true);
+}
+
+function resetZoom() {
+  if (mainChart) mainChart.dispatchAction({ type: 'dataZoom', start: 0, end: 100 });
+  if (stateChart) stateChart.dispatchAction({ type: 'dataZoom', start: 0, end: 100 });
+}
+
+function renderTradeLog() {
+  if (!tradeLog || tradeLog.length === 0) {
+    document.getElementById('tradeLogBody').innerHTML = '<tr><td colspan="6" style="padding:20px;text-align:center;color:var(--text2);">无交易记录</td></tr>';
+    return;
+  }
+
+  const typeLabels = {
+    'state_change': { label: '状态切换', color: '#58a6ff' },
+    'buy': { label: '买入', color: '#3fb950' },
+    'sell': { label: '卖出', color: '#f85149' },
+    't1_buy': { label: 'T+1买入', color: '#d29922' },
+    'filter_blocked': { label: '过滤阻止', color: '#8b949e' },
+    'rebalance': { label: '再平衡', color: '#ff7b72' },
+  };
+
+  document.getElementById('logCount').textContent = '（共 ' + tradeLog.length + ' 条）';
+
+  let html = '';
+  tradeLog.forEach(e => {
+    const tl = typeLabels[e.type] || { label: e.type, color: '#8b949e' };
+    const bg = e.type === 'state_change' ? 'rgba(88,166,255,0.05)' :
+               e.type === 'filter_blocked' ? 'rgba(139,148,158,0.08)' : 'transparent';
+    html += '<tr style="background:' + bg + ';">'
+      + '<td style="padding:6px 12px;border-bottom:1px solid #1a1f26;white-space:nowrap;font-variant-numeric:tabular-nums;">' + e.date + '</td>'
+      + '<td style="padding:6px 12px;border-bottom:1px solid #1a1f26;white-space:nowrap;"><span style="display:inline-block;padding:1px 6px;border-radius:3px;font-size:10px;font-weight:600;background:' + tl.color + '20;color:' + tl.color + ';">' + tl.label + '</span></td>'
+      + '<td style="padding:6px 12px;border-bottom:1px solid #1a1f26;">' + e.detail + '</td>'
+      + '<td style="padding:6px 12px;border-bottom:1px solid #1a1f26;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums;">$' + (e.qqq_price || 0).toFixed(2) + '</td>'
+      + '<td style="padding:6px 12px;border-bottom:1px solid #1a1f26;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums;">$' + (e.tqqq_price || 0).toFixed(4) + '</td>'
+      + '<td style="padding:6px 12px;border-bottom:1px solid #1a1f26;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums;">$' + fmtMoney(e.total_value || 0) + '</td>'
+      + '</tr>';
+  });
+  document.getElementById('tradeLogBody').innerHTML = html;
+}
+
+initCharts();
+runBacktest();
+</script>
+</body>
+</html>

@@ -1,0 +1,338 @@
+# QQQ/TQQQ 双核量化策略 V22.2 | 优化版
+# 核心升级：增加 MA10 右侧止跌确认 + 净头寸差额(Delta)调仓，告别无脑接飞刀与踏空损耗
+
+class Strategy(StrategyBase):
+    def initialize(self):
+        declare_strategy_type(AlgoStrategyType.SECURITY)
+        self.trigger_symbols()
+        self.custom_indicator()
+        self.global_variables()
+        self._init_ath_price()
+        
+        print("[INIT] 策略 V22.2 启动：已启用 MA10 右侧确认与净头寸调仓机制")
+        alert(
+            title="【策略启动】V22.2 优化版",
+            content="已部署：Anti-V反转过滤 + 绝望区右侧确认 + 差额(Delta)无损调仓。"
+        )
+
+    def trigger_symbols(self):
+        self.trig_main = declare_trig_symbol()
+
+    def custom_indicator(self):
+        pass
+
+    def global_variables(self):
+        self.contract_QQQ = Contract("US.QQQ")
+        self.contract_TQQQ = Contract("US.TQQQ")
+        
+        self.ma_long_window = 200
+        self.ma_short_window = 20
+        self.ma_micro_window = 10  # 新增：极短线均线，用于绝望区右侧抄底确认
+        
+        self.vol_window = 60
+        self.vol_factor = 2.0
+        self.high_zone = 0.95
+        
+        self.account_currency = Currency.USD
+        self.state_label = "INIT"
+        
+        self.pending_buy = False
+        # 废弃原有的 pending_target，改为记录需要补足的差额资金
+        self.pending_delta_q = 0.0
+        self.pending_delta_t = 0.0
+        
+        self.ath_price = 0.0
+        self.days_since_rebal = 0
+        self.risk_off_days = 0
+        self.min_risk_off_days = 2
+
+    def _init_ath_price(self):
+        max_price = 0.0
+        for i in range(1, 253):
+            h = bar_high(
+                symbol=self.contract_QQQ,
+                bar_type=BarType.D1,
+                select=i,
+                session_type=THType.RTH
+            )
+            if h is not None and h > max_price:
+                max_price = h
+        self.ath_price = max_price
+        print(f"[INIT] ATH初始化完成: {max_price}")
+
+    def has_open_orders(self):
+        try:
+            symbols = [self.contract_QQQ, self.contract_TQQQ]
+            for sym in symbols:
+                order_ids = request_orderid(
+                    symbol=sym,
+                    status=[],
+                    start="",
+                    end="",
+                    time_zone=TimeZone.MARKET_TIME_ZONE
+                )
+                if not order_ids:
+                    continue
+                
+                max_check = min(len(order_ids), 30)
+                for i in range(max_check):
+                    oid = order_ids[i]
+                    st = order_status(orderid=oid)
+                    if st in [OrderStatus.FILLED_ALL, OrderStatus.CANCELLED_ALL, OrderStatus.FAILED, OrderStatus.DELETED]:
+                        continue
+                    msg = f"未完成订单: {oid}, 状态={st}"
+                    print(f"[OPEN-ORDER] {msg}")
+                    alert(title="【策略暂停】存在未完成订单", content=msg + "；本轮不再触发新交易。")
+                    return True
+            return False
+        except Exception as e:
+            print("[WARN] 检查未完成订单失败，出于安全考虑本轮不交易")
+            return True
+
+    def handle_data(self):
+        if self.has_open_orders():
+            print("[SKIP] 存在未完成订单，本轮不下单")
+            return
+
+        # ---------------- 1. 获取基础数据 ----------------
+        close_qqq = bar_close(symbol=self.contract_QQQ, bar_type=BarType.D1, select=1, session_type=THType.RTH)
+        close_tqqq = bar_close(symbol=self.contract_TQQQ, bar_type=BarType.D1, select=1, session_type=THType.RTH)
+        vol_qqq = bar_volume(symbol=self.contract_QQQ, bar_type=BarType.D1, select=1, session_type=THType.RTH)
+        open_qqq = bar_open(symbol=self.contract_QQQ, bar_type=BarType.D1, select=1, session_type=THType.RTH)
+
+        if close_qqq is None or close_tqqq is None or close_qqq <= 0 or close_tqqq <= 0:
+            return
+
+        if open_qqq is None: open_qqq = close_qqq
+        if vol_qqq is None: vol_qqq = 0.0
+
+        # 更新历史高点与回撤
+        if close_qqq > self.ath_price:
+            self.ath_price = close_qqq
+            
+        drawdown = 0.0
+        if self.ath_price > 0:
+            drawdown = (close_qqq / self.ath_price) - 1.0
+
+        self.days_since_rebal += 1
+        
+        # 风险冷静期计算
+        if self.state_label in ["BEAR CASH", "ZONE BATTLE DEFEND", "TOP ESCAPE"]:
+            self.risk_off_days += 1
+        else:
+            self.risk_off_days = 0
+
+        # ---------------- 2. T+1 买入挂单执行 (仅买入差额) ----------------
+        if self.pending_buy:
+            print(f"[T+1] 资金已结算，执行买入差额: QQQ ${self.pending_delta_q:.2f}, TQQQ ${self.pending_delta_t:.2f}")
+            alert(
+                title="【T+1 买入执行】",
+                content=f"执行昨日留存的买入差额：QQQ ${self.pending_delta_q:.2f}, TQQQ ${self.pending_delta_t:.2f}"
+            )
+            self.execute_delta_buy(self.pending_delta_q, self.pending_delta_t, close_qqq, close_tqqq)
+            self.pending_buy = False
+            self.pending_delta_q = 0.0
+            self.pending_delta_t = 0.0
+            return
+
+        # ---------------- 3. 计算均线 ----------------
+        ma200 = ma(symbol=self.contract_QQQ, period=self.ma_long_window, bar_type=BarType.D1, data_type=DataType.CLOSE, select=1, session_type=THType.RTH)
+        ma20 = ma(symbol=self.contract_QQQ, period=self.ma_short_window, bar_type=BarType.D1, data_type=DataType.CLOSE, select=1, session_type=THType.RTH)
+        prev_ma20 = ma(symbol=self.contract_QQQ, period=self.ma_short_window, bar_type=BarType.D1, data_type=DataType.CLOSE, select=2, session_type=THType.RTH)
+        
+        # 新增：极短线指标用于绝望坑确认
+        ma10 = ma(symbol=self.contract_QQQ, period=self.ma_micro_window, bar_type=BarType.D1, data_type=DataType.CLOSE, select=1, session_type=THType.RTH)
+
+        # ---------------- 4. 逃顶信号判定 ----------------
+        is_top_signal = False
+        if self.ath_price > 0 and close_qqq >= self.ath_price * self.high_zone:
+            vol_total = 0.0
+            vol_count = 0
+            for i in range(2, self.vol_window + 2):
+                v = bar_volume(symbol=self.contract_QQQ, bar_type=BarType.D1, select=i, session_type=THType.RTH)
+                if v is not None:
+                    vol_total += v
+                    vol_count += 1
+            if vol_count >= self.vol_window:
+                vol_ma = vol_total / float(vol_count)
+                if vol_qqq > vol_ma * self.vol_factor and close_qqq < open_qqq:
+                    is_top_signal = True
+
+        # ---------------- 5. 核心状态机 (含 MA10 优化) ----------------
+        next_state = self.state_label
+
+        if is_top_signal:
+            next_state = "TOP ESCAPE"
+        elif ma200 is not None and close_qqq < ma200:
+            if drawdown <= -0.30:
+                # 优化点：不再无脑满仓TQQQ，必须站上MA10确认短线止跌
+                if ma10 is not None and close_qqq > ma10:
+                    next_state = "ZONE DESPAIR TQQQ"
+                else:
+                    next_state = "ZONE BATTLE DEFEND" # 跌幅虽深但仍在加速赶底，保持防守
+            elif drawdown <= -0.10:
+                if ma20 is not None and close_qqq > ma20:
+                    next_state = "ZONE BATTLE ATTACK"
+                else:
+                    next_state = "ZONE BATTLE DEFEND"
+            else:
+                next_state = "BEAR CASH"
+        else:
+            if drawdown < -0.10:
+                next_state = "ZONE BATTLE ATTACK"
+            else:
+                next_state = "NORMAL"
+
+        raw_next_state = next_state
+        
+        # ---------------- 6. Anti-V 反转过滤 ----------------
+        risk_off_list = ["BEAR CASH", "ZONE BATTLE DEFEND", "TOP ESCAPE"]
+        risk_on_list = ["ZONE BATTLE ATTACK", "NORMAL", "ZONE DESPAIR TQQQ"]
+        blocked = False
+        blocked_reasons = []
+
+        if self.state_label in risk_off_list and raw_next_state in risk_on_list:
+            if self.risk_off_days < self.min_risk_off_days:
+                blocked = True
+                blocked_reasons.append(f"冷静期未满({self.risk_off_days}/{self.min_risk_off_days}天)")
+            if ma20 is not None and prev_ma20 is not None:
+                if ma20 < prev_ma20:
+                    blocked = True
+                    blocked_reasons.append("MA20斜率向下，反弹未确认")
+            else:
+                blocked = True
+                blocked_reasons.append("MA20数据不足")
+
+        if blocked:
+            next_state = self.state_label
+            reason_text = "；".join(blocked_reasons)
+            alert(
+                title="【反转过滤】延迟进攻",
+                content=f"原计划切至 {raw_next_state}，但触发过滤：{reason_text}。保持原状态。"
+            )
+
+        # ---------------- 7. 目标权重分配 ----------------
+        tg_q, tg_t = 0.0, 0.0
+        if next_state == "ZONE DESPAIR TQQQ":
+            tg_q, tg_t = 0.0, 0.99
+        elif next_state == "ZONE BATTLE ATTACK":
+            tg_q, tg_t = 0.0, 0.99
+        elif next_state == "ZONE BATTLE DEFEND":
+            tg_q, tg_t = 0.90, 0.0
+        elif next_state == "BEAR CASH":
+            tg_q, tg_t = 0.0, 0.0
+        elif next_state == "TOP ESCAPE":
+            tg_q, tg_t = 0.90, 0.0
+        elif next_state == "NORMAL":
+            tg_q, tg_t = 0.45, 0.45
+
+        # ---------------- 8. 执行调仓 ----------------
+        self.process_trading(next_state, tg_q, tg_t, close_qqq, close_tqqq)
+
+    # ==================== 辅助与执行函数重构 ====================
+
+    def _get_holding_qty(self, symbol):
+        try:
+            qty = position_holding_qty(symbol=symbol)
+            return int(qty) if qty is not None else 0
+        except Exception:
+            return 0
+
+    def _get_position_value(self, symbol, price):
+        try:
+            val = position_market_cap(symbol=symbol)
+            if val is not None: return float(val)
+        except Exception:
+            pass
+        qty = self._get_holding_qty(symbol)
+        return float(qty) * float(price) if price else 0.0
+
+    def process_trading(self, next_state, tg_q, tg_t, p_q, p_t):
+        need_action = False
+        prev_state = self.state_label
+        
+        if next_state != prev_state:
+            print(f"[SIGNAL] 状态切换: {prev_state} -> {next_state}")
+            self.state_label = next_state
+            need_action = True
+            self.days_since_rebal = 0
+            alert(title="【状态切换】", content=f"目标权重 -> QQQ: {tg_q*100}%, TQQQ: {tg_t*100}%")
+        
+        # NORMAL 状态偏离20%触发再平衡
+        elif next_state == "NORMAL":
+            val_q = self._get_position_value(self.contract_QQQ, p_q)
+            val_t = self._get_position_value(self.contract_TQQQ, p_t)
+            total = val_q + val_t
+            if total > 0:
+                deviation = abs(val_q - val_t) / total
+                if deviation > 0.20:
+                    need_action = True
+                    alert(title="【再平衡触发】", content="市值偏离超20%，执行再平衡。")
+
+        if not need_action: return
+
+        equity = net_asset(currency=self.account_currency)
+        if not equity or equity <= 0: return
+
+        # 计算目标市值与当前市值的差额 (Delta)
+        target_val_q = equity * tg_q
+        target_val_t = equity * tg_t
+        
+        curr_val_q = self._get_position_value(self.contract_QQQ, p_q)
+        curr_val_t = self._get_position_value(self.contract_TQQQ, p_t)
+        
+        delta_q = target_val_q - curr_val_q
+        delta_t = target_val_t - curr_val_t
+        
+        min_tr = 500.0
+        sold = False
+        
+        # --- 第一步：削减超出目标的仓位 (卖出) ---
+        if delta_q < -min_tr and p_q > 0:
+            qty_q = int(abs(delta_q) / p_q)
+            actual_holding = self._get_holding_qty(self.contract_QQQ)
+            qty_q = min(qty_q, actual_holding) # 防止超卖
+            if qty_q > 0:
+                place_market(symbol=self.contract_QQQ, qty=qty_q, side=OrderSide.SELL, time_in_force=TimeInForce.DAY)
+                print(f"[SELL] QQQ: {qty_q} 股")
+                sold = True
+                
+        if delta_t < -min_tr and p_t > 0:
+            qty_t = int(abs(delta_t) / p_t)
+            actual_holding = self._get_holding_qty(self.contract_TQQQ)
+            qty_t = min(qty_t, actual_holding)
+            if qty_t > 0:
+                place_market(symbol=self.contract_TQQQ, qty=qty_t, side=OrderSide.SELL, time_in_force=TimeInForce.DAY)
+                print(f"[SELL] TQQQ: {qty_t} 股")
+                sold = True
+
+        # --- 第二步：买入差额 (处理 T+1 或直接买入) ---
+        buy_delta_q = delta_q if delta_q > min_tr else 0.0
+        buy_delta_t = delta_t if delta_t > min_tr else 0.0
+
+        if buy_delta_q == 0 and buy_delta_t == 0:
+            return
+
+        if sold:
+            # 存在卖出操作，因为现金账户需要T+1结算，仅把需要买入的“差额”挂起到明天
+            self.pending_buy = True
+            self.pending_delta_q = buy_delta_q
+            self.pending_delta_t = buy_delta_t
+            print("[T+1] 卖出已提交。保留底仓，差额资金将在明日结算后买入。")
+            alert(title="【T+1 保护机制】", content="已卖出超额仓位，未动底仓。明日将买入差额补足目标权重。")
+        else:
+            # 没有卖出动作（例如纯现金加仓），直接执行买入
+            self.execute_delta_buy(buy_delta_q, buy_delta_t, p_q, p_t)
+
+    def execute_delta_buy(self, delta_q, delta_t, p_q, p_t):
+        if delta_q > 500.0 and p_q > 0:
+            need_qty_q = int(delta_q / p_q)
+            if need_qty_q > 0:
+                place_market(symbol=self.contract_QQQ, qty=need_qty_q, side=OrderSide.BUY, time_in_force=TimeInForce.DAY)
+                print(f"[BUY-DELTA] QQQ: {need_qty_q} 股")
+                
+        if delta_t > 500.0 and p_t > 0:
+            need_qty_t = int(delta_t / p_t)
+            if need_qty_t > 0:
+                place_market(symbol=self.contract_TQQQ, qty=need_qty_t, side=OrderSide.BUY, time_in_force=TimeInForce.DAY)
+                print(f"[BUY-DELTA] TQQQ: {need_qty_t} 股")
